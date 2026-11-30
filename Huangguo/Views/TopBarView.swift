@@ -14,8 +14,14 @@ struct TopBarView: View {
                 BrandMark()
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("黄果下载")
-                        .font(.headline.weight(.semibold))
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text("黄果下载")
+                            .font(.headline.weight(.semibold))
+                        Text("(如提示当前地区不可用，可将代理切换到新加坡节点后再次尝试)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     Text(store.statusText.isEmpty ? "PikPak 分享下载" : store.statusText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -88,6 +94,18 @@ struct TopBarView: View {
                 .help("更稳但清晰度可能更低")
                 .onChange(of: store.preferTranscoding) { _, value in
                     store.downloads.preferTranscoding = value
+                }
+
+                Toggle(isOn: $store.autoFallback) {
+                    Text("失败自动换源重试")
+                        .font(.caption)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(Theme.rose)
+                .help("仅当原始来源疑似不完整时尝试转码，清晰度可能更低")
+                .onChange(of: store.autoFallback) { _, _ in
+                    store.persistSettings()
                 }
 
                 Spacer()
