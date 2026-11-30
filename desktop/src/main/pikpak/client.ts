@@ -281,10 +281,12 @@ export class PikPakShareClient {
     const medias = response.file_info?.medias ?? []
     const seconds = Number(response.file_info?.params?.duration)
     const duration = Number.isFinite(seconds) && seconds > 0 ? seconds : 0
-    const transcoded = medias.find((media) => !media.is_origin && media.link?.url)
-    if (transcoded?.link?.url) return { remote: transcoded.link.url, duration }
     const origin = medias.find((media) => media.is_origin && media.link?.url)
     if (origin?.link?.url) return { remote: origin.link.url, duration }
+    const direct = response.file_info?.web_content_link
+    if (direct) return { remote: direct, duration }
+    const transcoded = medias.find((media) => !media.is_origin && media.link?.url)
+    if (transcoded?.link?.url) return { remote: transcoded.link.url, duration }
     const fallback = response.file_info?.web_content_link || medias[0]?.link?.url
     if (!fallback) throw new PikPakError('没有可播放的视频流')
     return { remote: fallback, duration }

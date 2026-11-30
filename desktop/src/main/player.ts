@@ -26,7 +26,7 @@ const cache = new Map<string, ResolvedStream>()
 const inflight = new Map<string, Promise<ResolvedStream>>()
 const windows = new Map<string, BrowserWindow>()
 const bufferedSeconds = new Map<string, number>()
-const localBuffers = new Map<string, { path: string; written: number; done: boolean; contentType: string }>()
+const localBuffers = new Map<string, { path: string; written: number; done: boolean; error?: string; contentType: string }>()
 const playbackControllers = new Map<string, AbortController>()
 
 let resolver: Resolver | null = null
@@ -219,6 +219,7 @@ function playerPage(fileId: string): string {
         diskBuffered = info.bufferedSeconds || 0
         diskBytes = info.bytes || 0
         updateTimeline()
+        if (info.error) { msg.style.display = 'flex'; msg.textContent = info.error + '（实际 ' + clock(diskBuffered) + ' / 标注 ' + clock(totalDuration) + '）' }
       } catch { updateTimeline() }
       finally { infoPending = false }
     }
@@ -282,14 +283,14 @@ function mediaHeaders(response: Response, contentType: string): Headers {
 // Each response owns a separate file: seek requests and concurrent playback never overwrite downloads.
 async function saveBuffer(
   body: ReadableStream<Uint8Array>, stream: ResolvedStream,
-  extension: string, complete: boolean, finished?: Promise<boolean>, fileId?: string
+  extension: string, complete: boolean, finished?: Promise<true | string>, fileId?: string
 ): Promise<ReadableStream<Uint8Array>> {
   await mkdir(stream.saveDirectory, { recursive: true })
   const stem = sanitizeFileName(stream.fileName).replace(/\.[^.]+$/, '')
   const destination = join(stream.saveDirectory, `${stem}.播放缓冲-${randomUUID().slice(0, 8)}.${extension}`)
   const partial = `${destination.slice(0, -(extension.length + 1))}.part.${extension}`
   const file = await open(partial, 'wx')
-  const saved = { path: partial, written: 0, done: false, contentType: extension === 'mp4' ? 'video/mp4' : stream.contentType }
+  const saved = { path: partial, written: 0, done: false, error: '', contentType: extension === 'mp4' ? 'video/mp4' : stream.contentType }
   if (fileId) localBuffers.set(fileId, saved)
   const reader = body.getReader()
   const playbackFile = await open(partial, 'r')
@@ -315,12 +316,19 @@ async function saveBuffer(
         saved.written = written
         notify()
       }
-      if (complete && (!finished || await finished)) {
+      const conversionResult = finished ? await finished : true
+      const convertedOK = conversionResult === true
+      const actual = fileId ? bufferedSeconds.get(fileId) ?? 0 : 0
+      const short = stream.duration > 0 && actual > 0 && actual < stream.duration - Math.max(3, stream.duration * 0.02)
+      if (conversionResult !== true) saved.error = conversionResult + '，已保留缓冲文件'
+      else if (short) saved.error = '视频流已结束，但短于标注时长，已保留缓冲文件'
+      if (complete && convertedOK && !short) {
         await rename(partial, destination)
         saved.path = destination
       }
     } catch (error) {
       failure = error
+      saved.error = error instanceof Error ? error.message : '缓冲失败'
       await reader.cancel().catch(() => undefined)
     } finally {
       await file.close()
@@ -395,8 +403,6 @@ async function fetchMedia(fileId: string, request: Request, refresh = false): Pr
     const reader = response.body.getReader()
     const first = await reader.read()
     const bytes = first.value
-    const transportStream = bytes && bytes[0] === 0x47 && (bytes.length < 189 || bytes[188] === 0x47)
-    console.info('播放器数据头', { signature: bytes ? Buffer.from(bytes.subarray(0, 16)).toString('hex') : 'empty', transportStream: Boolean(transportStream) })
     const body = new ReadableStream<Uint8Array>({
       start(controller) { if (bytes) controller.enqueue(bytes) },
       async pull(controller) {
@@ -406,14 +412,12 @@ async function fetchMedia(fileId: string, request: Request, refresh = false): Pr
       },
       cancel() { return reader.cancel() }
     })
-    if (transportStream) {
-      // A range probe is only used to identify the container. Feed the converter from byte zero.
+    if (bytes?.length) {
+      // HTTP range requests let FFmpeg seek and resume interrupted reads.
+      const source = new URL('/source', playerOrigin)
+      source.searchParams.set('token', accessToken)
+      source.searchParams.set('file', fileId)
       await body.cancel()
-      const full = await net.fetch(stream.remote, {
-        headers: forwardHeaders(new Request(request.url), stream.userAgent),
-        signal
-      })
-      if (!full.ok || !full.body) throw new PikPakError(`视频服务器返回 HTTP ${full.status}`)
       const binary = [
         join(process.resourcesPath, process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'),
         join(app.getAppPath(), 'build', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'),
@@ -421,7 +425,10 @@ async function fetchMedia(fileId: string, request: Request, refresh = false): Pr
       ].find(existsSync)
       const converter = spawn(binary ?? 'ffmpeg', [
         '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:3', '-stats_period', '1',
-        '-fflags', '+genpts+discardcorrupt', '-i', 'pipe:0',
+        '-fflags', '+genpts+discardcorrupt', '-rw_timeout', '30000000',
+        '-reconnect', '1', '-reconnect_on_network_error', '1',
+        '-reconnect_on_http_error', '502,503,504', '-reconnect_delay_max', '2',
+        '-reconnect_max_retries', '2', '-i', source.href,
         '-map', '0:v:0', '-map', '0:a:0?',
         '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
         '-pix_fmt', 'yuv420p', '-g', '48',
@@ -443,15 +450,27 @@ async function fetchMedia(fileId: string, request: Request, refresh = false): Pr
           }
         }
       })
-      const converted = new Promise<boolean>((resolve) => {
-        converter.once('close', (code) => resolve(code === 0))
-        converter.once('error', () => resolve(false))
+      let conversionError = ''
+      converter.stderr.on('data', (chunk: Buffer) => {
+        conversionError = (conversionError + chunk.toString()).slice(-4096)
       })
-      converter.stderr.on('data', (data) => console.error('视频转换:', data.toString()))
-      const stop = (): void => { converter.kill(); void full.body?.cancel().catch(() => undefined) }
+      const converted = new Promise<true | string>((resolve) => {
+        converter.once('close', (code) => {
+          if (code === 0) resolve(true)
+          else if (/timed out|timeout/i.test(conversionError)) resolve('读取视频超时')
+          else if (/HTTP error|I\/O error|Connection|Stream ends prematurely/i.test(conversionError)) {
+            resolve('视频源连接中断')
+          } else if (/Invalid data|moov atom not found/i.test(conversionError)) {
+            resolve('视频源数据不完整或格式无法读取')
+          } else resolve('视频转换未完整结束')
+        })
+        converter.once('error', () => resolve('无法启动视频转换器'))
+      })
+      const stop = (): void => { converter.kill() }
       signal.addEventListener('abort', stop, { once: true })
       converter.once('close', () => signal.removeEventListener('abort', stop))
-      void pipeline(Readable.fromWeb(full.body as never), converter.stdin).catch(() => converter.kill())
+      if (signal.aborted) stop()
+      converter.stdin.end()
       return new Response(await saveBuffer(Readable.toWeb(converter.stdout) as ReadableStream<Uint8Array>, stream, 'mp4', true, converted, fileId), {
         headers: { 'content-type': 'video/mp4', 'cache-control': 'no-store' }
       })
@@ -483,7 +502,7 @@ async function handleStream(request: Request): Promise<Response> {
       const fileId = url.searchParams.get('file') ?? ''
       const stream = await resolveStream(fileId)
       const local = localBuffers.get(fileId)
-      return Response.json({ duration: stream.duration, bufferedSeconds: bufferedSeconds.get(fileId) ?? 0, bytes: local?.written ?? 0 })
+      return Response.json({ duration: stream.duration, bufferedSeconds: bufferedSeconds.get(fileId) ?? 0, bytes: local?.written ?? 0, done: local?.done ?? false, error: local?.error ?? '' })
     } catch {
       return Response.json({ duration: 0 })
     }
@@ -500,6 +519,57 @@ async function handleStream(request: Request): Promise<Response> {
     if (match) headers['content-range'] = `bytes ${start}-${end}/${requestedSize}`
     const input = request.method === 'HEAD' ? null : createReadStream(local.path, { start, end })
     return new Response(input ? Readable.toWeb(input) as ReadableStream<Uint8Array> : null, { status: match ? 206 : 200, headers })
+  }
+  if (url.pathname === '/source') {
+    const fileId = url.searchParams.get('file') ?? ''
+    const playback = playbackControllers.get(fileId)
+    if (!playback) return new Response(null, { status: 404 })
+    const stream = await resolveStream(fileId)
+    const headers = forwardHeaders(request, stream.userAgent)
+    headers.set('Accept-Encoding', 'identity')
+    const signal = AbortSignal.any([request.signal, playback.signal])
+    const upstream = await net.fetch(stream.remote, { method: request.method, headers, signal })
+    const range = request.headers.get('range')?.match(/^bytes=(\d+)-(\d*)$/)
+    const served = upstream.headers.get('content-range')?.match(/^bytes (\d+)-(\d+)\/(\d+)$/)
+    const responseHeaders = mediaHeaders(upstream, stream.contentType)
+    if (request.method === 'GET' && upstream.status === 206 && upstream.body && range && served) {
+      const start = Number(range[1])
+      const total = Number(served[3])
+      const end = Math.min(range[2] ? Number(range[2]) : total - 1, total - 1)
+      if (start === Number(served[1]) && Number(served[2]) < end) {
+        // Some servers return a bounded 206 even when the client requests through EOF.
+        async function* readRanges(): AsyncGenerator<Uint8Array> {
+          let part = upstream
+          let position = start
+          while (position <= end) {
+            const bounds = part.headers.get('content-range')?.match(/^bytes (\d+)-(\d+)\/(\d+)$/)
+            if (part.status !== 206 || !bounds || Number(bounds[1]) !== position ||
+                Number(bounds[3]) !== total || Number(bounds[2]) < position ||
+                Number(bounds[2]) > end || !part.body) {
+              await part.body?.cancel()
+              throw new Error('视频源返回了不连续的分段')
+            }
+            const next = Number(bounds[2]) + 1
+            for await (const chunk of Readable.fromWeb(part.body as never)) {
+              position += chunk.length
+              if (position > next) throw new Error('视频分段超出标注长度')
+              yield chunk
+            }
+            if (position !== next) throw new Error('视频分段提前结束')
+            if (position <= end) {
+              headers.set('Range', `bytes=${position}-${end}`)
+              part = await net.fetch(stream.remote, { headers, signal })
+            }
+          }
+        }
+        responseHeaders.set('content-range', `bytes ${start}-${end}/${total}`)
+        responseHeaders.set('content-length', String(end - start + 1))
+        return new Response(Readable.toWeb(Readable.from(readRanges())) as ReadableStream<Uint8Array>, {
+          status: 206, headers: responseHeaders
+        })
+      }
+    }
+    return new Response(upstream.body, { status: upstream.status, headers: responseHeaders })
   }
   if (url.pathname === '/media') {
     const fileId = url.searchParams.get('file') ?? ''
