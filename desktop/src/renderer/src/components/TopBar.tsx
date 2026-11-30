@@ -5,10 +5,8 @@ import { BrandMark, RoseButton, WindowControls } from './widgets'
 
 const sharePresets = [
   'https://mypikpak.com/s/VP7IDEGRPG1n2mL6K8dUYc1lo2/AAAA4lO0ZEHN_9pmVsYKapj4o2_VP7',
-  'https://mypikpak.com/s/VP4-ev164HCWluoJSA8wdq7Ko2/AAO3_OoLU43uaC17RAQjlIBgo2_VP2/AAA_h5VjTDWZl9SAtwWPQTQto2_VP4',
   'https://mypikpak.com/s/VP3KH3E7ppAzZZ4DNMYrc-ioo2/AAAAEIoPCqtcutnuNj8op4Ylo2_VP3',
   'https://mypikpak.com/s/VP2en7G4U5iUH-iq1c859v4Qo2/AAC_6JVcChzYyDg8-1kz7WIko2_VP0',
-  'https://mypikpak.com/s/VP0wib21ePNb_Dh-17ercY_lo2/AAAA2Yu8Oja1sI61Huva4Qfuo2_VP0/AAMRKpfE8-PxCC405bMgzBtYo2_VP4',
   'https://mypikpak.com/s/VP17peg3GYHJVSzZCxilcxQTo2/AABbOWIT4DzxaqBtpKMuU4J7o2_VP0',
   'https://mypikpak.com/s/VP5v2F1EkmIXioXbcFeHrgORo2',
   'https://mypikpak.com/s/VP49Pkry4HCWluoJSA91P1Tfo2/AAMcLNX46oZvLsyBv1DmBtAmo2_VP0'
