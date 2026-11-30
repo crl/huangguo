@@ -18,6 +18,7 @@ final class AppStore {
     var selectedIDs: Set<String> = []
     var searchText = ""
     var preferTranscoding = false
+    var autoFallback: Bool
 
     let client: PikPakShareClient
     let downloads: DownloadManager
@@ -32,6 +33,7 @@ final class AppStore {
         self.shareURL = UserDefaults.standard.string(forKey: "shareURL")
             ?? "https://mypikpak.com/s/VP0D6es97vgNquS_avxUCiOIo2/ABEOncidTpkZZZFFWu0AE3mmo2_VOw"
         self.sharePassword = UserDefaults.standard.string(forKey: "sharePassword") ?? ""
+        self.autoFallback = UserDefaults.standard.bool(forKey: "autoFallback")
         if let path = UserDefaults.standard.string(forKey: "saveDirectory") {
             self.saveDirectory = URL(fileURLWithPath: path)
         } else {
@@ -39,6 +41,7 @@ final class AppStore {
                 .urls(for: .moviesDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("PikPak", isDirectory: true)
         }
+        downloads.autoFallback = autoFallback
     }
 
     var filteredItems: [ShareItem] {
@@ -57,7 +60,9 @@ final class AppStore {
         UserDefaults.standard.set(shareURL, forKey: "shareURL")
         UserDefaults.standard.set(sharePassword, forKey: "sharePassword")
         UserDefaults.standard.set(saveDirectory.path, forKey: "saveDirectory")
+        UserDefaults.standard.set(autoFallback, forKey: "autoFallback")
         downloads.preferTranscoding = preferTranscoding
+        downloads.autoFallback = autoFallback
     }
 
     func openShare() async {

@@ -89,11 +89,68 @@ enum MediaIntegrity {
     }
 }
 
+enum TransferFailure: LocalizedError {
+    case invalidResponse(String)
+    case shortRange(Int64, Int64)
+    case shortDeclared(Int64, Int64)
+    case boundaryAvailable
+    case unsatisfiedRange(Int64?)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidResponse(let message): return message
+        case .shortRange(let received, let total): return "当前来源未返回全部数据（\(received) / \(total)）"
+        case .shortDeclared(let received, let total): return "当前来源声明的文件长度不足（\(received) / \(total)）"
+        case .boundaryAvailable: return "边界可用，继续原来源下载"
+        case .unsatisfiedRange: return "当前来源拒绝续传"
+        }
+    }
+}
+
+final class TransferIdentity: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: String?
+    var validator: String? {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); defer { lock.unlock() }; stored = newValue }
+    }
+}
+
+struct TransferResult {
+    let total: Int64
+    let validator: String?
+}
+
+struct ContentRange {
+    let start: Int64?
+    let end: Int64?
+    let total: Int64?
+
+    static func parse(_ value: String?) -> ContentRange? {
+        guard let value, value.lowercased().hasPrefix("bytes ") else { return nil }
+        let parts = value.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let total = parts[1] == "*" ? nil : Int64(parts[1])
+        if parts[1] != "*", total == nil || total! < 0 { return nil }
+        if parts[0] == "*" { return ContentRange(start: nil, end: nil, total: total) }
+        let bounds = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]),
+              start >= 0, end >= start, total == nil || end < total! else { return nil }
+        return ContentRange(start: start, end: end, total: total)
+    }
+}
+
 final class ResumableTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let destination: URL
     private let expectedSize: Int64
     private let progressHandler: @Sendable (Int64, Int64) -> Void
-    private let continuation: CheckedContinuation<Void, Error>
+    private let continuation: CheckedContinuation<TransferResult, Error>
+    private let previousValidator: String?
+    private let identity: TransferIdentity?
+    private let boundaryProbe: Bool
+    private var validator: String?
+    private var total: Int64 = 0
+    private var responseEnd: Int64?
     private var handle: FileHandle?
     private var settled = false
     private var startedAt: Int64
@@ -105,7 +162,10 @@ final class ResumableTransfer: NSObject, URLSessionDataDelegate, @unchecked Send
         destination: URL,
         startOffset: Int64,
         expectedSize: Int64,
-        continuation: CheckedContinuation<Void, Error>,
+        continuation: CheckedContinuation<TransferResult, Error>,
+        validator: String?,
+        identity: TransferIdentity?,
+        boundaryProbe: Bool,
         progressHandler: @escaping @Sendable (Int64, Int64) -> Void
     ) {
         self.destination = destination
@@ -113,6 +173,9 @@ final class ResumableTransfer: NSObject, URLSessionDataDelegate, @unchecked Send
         self.received = startOffset
         self.expectedSize = expectedSize
         self.continuation = continuation
+        self.previousValidator = validator
+        self.identity = identity
+        self.boundaryProbe = boundaryProbe
         self.progressHandler = progressHandler
     }
 
@@ -127,7 +190,25 @@ final class ResumableTransfer: NSObject, URLSessionDataDelegate, @unchecked Send
             finish(.failure(PikPakError.http(-1)))
             return
         }
-        guard (200...206).contains(http.statusCode) else {
+        if http.statusCode == 416 {
+            let range = ContentRange.parse(http.value(forHTTPHeaderField: "Content-Range"))
+            completionHandler(.cancel)
+            finish(.failure(TransferFailure.unsatisfiedRange(range?.start == nil ? range?.total : nil)))
+            return
+        }
+        if boundaryProbe {
+            completionHandler(.cancel)
+            if http.statusCode == 206,
+               let range = ContentRange.parse(http.value(forHTTPHeaderField: "Content-Range")),
+               range.start == startedAt, range.end == startedAt,
+               (expectedSize <= 0 || range.total == expectedSize) {
+                finish(.failure(TransferFailure.boundaryAvailable))
+            } else {
+                finish(.failure(TransferFailure.invalidResponse("边界探测未返回有效结果，已保留原文件")))
+            }
+            return
+        }
+        guard http.statusCode == 200 || http.statusCode == 206 else {
             completionHandler(.cancel)
             finish(.failure(PikPakError.http(http.statusCode)))
             return
@@ -135,48 +216,41 @@ final class ResumableTransfer: NSObject, URLSessionDataDelegate, @unchecked Send
 
         do {
             let remoteSize = http.expectedContentLength
-            if http.statusCode == 206 {
-                if !FileManager.default.fileExists(atPath: destination.path) {
-                    FileManager.default.createFile(atPath: destination.path, contents: nil)
-                }
-            } else if startedAt > 0 {
-                // 服务器没按 Range 返回。只有确认这是完整更大文件时才覆盖，避免把续传进度清掉循环重下。
-                let isFullFile = remoteSize > startedAt && (expectedSize <= 0 || remoteSize >= expectedSize)
-                if !isFullFile {
-                    completionHandler(.cancel)
-                    finish(.failure(PikPakError.http(416)))
-                    return
-                }
-                if FileManager.default.fileExists(atPath: destination.path) {
-                    try FileManager.default.removeItem(at: destination)
-                }
-                FileManager.default.createFile(atPath: destination.path, contents: nil)
-                startedAt = 0
-                received = 0
-            } else {
-                if FileManager.default.fileExists(atPath: destination.path) {
-                    try FileManager.default.removeItem(at: destination)
-                }
-                FileManager.default.createFile(atPath: destination.path, contents: nil)
-                startedAt = 0
-                received = 0
+            let etag = http.value(forHTTPHeaderField: "ETag")
+            validator = (etag?.hasPrefix("W/") == false ? etag : nil) ?? http.value(forHTTPHeaderField: "Last-Modified")
+            if let previousValidator, let validator, previousValidator != validator {
+                throw TransferFailure.invalidResponse("续传资源已变化，已保留原有文件")
             }
-
+            if let validator { identity?.validator = validator }
+            if http.statusCode == 206 {
+                if startedAt > 0 && (previousValidator == nil || validator != previousValidator) {
+                    throw TransferFailure.invalidResponse("服务器未提供一致的资源标识，无法安全续传；已保留部分文件")
+                }
+                guard let range = ContentRange.parse(http.value(forHTTPHeaderField: "Content-Range")),
+                      let start = range.start, let end = range.end, let fullSize = range.total,
+                      start == startedAt, remoteSize < 0 || remoteSize == end - start + 1 else {
+                    throw TransferFailure.invalidResponse("服务器返回的续传范围无效")
+                }
+                total = fullSize
+                responseEnd = end + 1
+            } else {
+                guard startedAt == 0 else {
+                    throw TransferFailure.invalidResponse("服务器不支持安全续传，已保留原有文件")
+                }
+                guard remoteSize > 0 else {
+                    throw TransferFailure.invalidResponse("服务器未提供可信的文件大小")
+                }
+                total = remoteSize
+                responseEnd = remoteSize
+            }
+            if !FileManager.default.fileExists(atPath: destination.path) {
+                FileManager.default.createFile(atPath: destination.path, contents: nil)
+            }
             let handle = try FileHandle(forWritingTo: destination)
-            if http.statusCode == 206 {
-                try handle.seekToEnd()
-            } else {
-                try handle.truncate(atOffset: 0)
-            }
+            if startedAt > 0 { try handle.seekToEnd() }
+            else { try handle.truncate(atOffset: 0) }
             self.handle = handle
-
-            let expected: Int64
-            if http.statusCode == 206 {
-                expected = startedAt + max(0, remoteSize)
-            } else {
-                expected = max(expectedSize, remoteSize)
-            }
-            progressHandler(received, expected)
+            progressHandler(received, total)
             completionHandler(.allow)
         } catch {
             completionHandler(.cancel)
@@ -186,15 +260,12 @@ final class ResumableTransfer: NSObject, URLSessionDataDelegate, @unchecked Send
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         do {
+            guard received + Int64(data.count) <= (responseEnd ?? 0) else {
+                throw TransferFailure.invalidResponse("服务器返回的数据超出声明范围")
+            }
             try handle?.write(contentsOf: data)
             received += Int64(data.count)
-            let expected = (dataTask.response as? HTTPURLResponse).map { http -> Int64 in
-                if http.statusCode == 206 {
-                    return startedAt + max(0, http.expectedContentLength)
-                }
-                return max(received, http.expectedContentLength)
-            } ?? received
-            progressHandler(received, expected)
+            progressHandler(received, total)
         } catch {
             finish(.failure(error))
         }
@@ -219,12 +290,20 @@ final class ResumableTransfer: NSObject, URLSessionDataDelegate, @unchecked Send
         handle = nil
         if let error {
             finish(.failure(error))
+        } else if received != responseEnd {
+            finish(.failure(TransferFailure.invalidResponse("响应数据长度不匹配")))
+        } else if received < total {
+            finish(.failure(TransferFailure.shortRange(received, total)))
+        } else if expectedSize > 0 && total < expectedSize {
+            finish(.failure(TransferFailure.shortDeclared(total, expectedSize)))
+        } else if expectedSize > 0 && total != expectedSize {
+            finish(.failure(TransferFailure.invalidResponse("响应文件大小与原文件不一致")))
         } else {
-            finish(.success(()))
+            finish(.success(TransferResult(total: total, validator: validator ?? previousValidator)))
         }
     }
 
-    private func finish(_ result: Result<Void, Error>) {
+    private func finish(_ result: Result<TransferResult, Error>) {
         guard !settled else { return }
         settled = true
         session?.finishTasksAndInvalidate()
@@ -263,35 +342,37 @@ enum FileTransfer {
         to destination: URL,
         expectedSize: Int64,
         userAgent: String,
+        validator: String? = nil,
+        identity: TransferIdentity? = nil,
+        boundaryProbe: Bool = false,
         onProgress: @escaping @Sendable (Int64, Int64) -> Void
-    ) async throws {
+    ) async throws -> TransferResult {
         try FileManager.default.createDirectory(
             at: destination.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
 
         let existing = MediaIntegrity.fileSize(at: destination)
-        if existing > 0, MediaIntegrity.isComplete(at: destination, expectedSize: expectedSize) {
-            onProgress(existing, max(existing, expectedSize))
-            return
-        }
-
         let offset = existing
         var request = URLRequest(url: remote)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("https://mypikpak.com/", forHTTPHeaderField: "Referer")
         if offset > 0 {
-            request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
+            request.setValue(boundaryProbe ? "bytes=\(offset)-\(offset)" : "bytes=\(offset)-", forHTTPHeaderField: "Range")
+            if let validator { request.setValue(validator, forHTTPHeaderField: "If-Range") }
         }
 
         let cancellation = TransferCancellation()
-        try await withTaskCancellationHandler {
-          try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        let result = try await withTaskCancellationHandler {
+          try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<TransferResult, Error>) in
             let monitor = ResumableTransfer(
                 destination: destination,
                 startOffset: offset,
                 expectedSize: expectedSize,
                 continuation: continuation,
+                validator: validator,
+                identity: identity,
+                boundaryProbe: boundaryProbe,
                 progressHandler: onProgress
             )
             monitor.rangeHeader = request.value(forHTTPHeaderField: "Range")
@@ -308,12 +389,11 @@ enum FileTransfer {
         }
         try Task.checkCancellation()
 
-        let finalSize = MediaIntegrity.fileSize(at: destination)
         let declared = MediaIntegrity.declaredEnd(at: destination) ?? 0
-        let needed = max(expectedSize, declared)
-        if needed > 1024, finalSize < needed {
-            throw PikPakError.truncated(finalSize, needed)
+        guard MediaIntegrity.fileSize(at: destination) == result.total, declared <= result.total else {
+            throw TransferFailure.invalidResponse("下载数据与文件声明的长度不一致")
         }
+        return result
     }
 }
 
@@ -322,15 +402,37 @@ enum FileTransfer {
 final class DownloadManager {
     private(set) var items: [DownloadItem] = []
     var preferTranscoding = false
+    var autoFallback = false
     var maxConcurrent = 2
 
-    private let client: PikPakShareClient
+    private let selectSource: @Sendable (String, Bool, Bool) async throws -> DownloadSelection
+    private let userAgent: @Sendable () async -> String
+    private let retryDelay: @Sendable (UInt64) async throws -> Void
     private var workerTasks: [UUID: Task<Void, Never>] = [:]
     private var runningWorkers: Set<UUID> = []
+    private var sourceURLs: [UUID: URL] = [:]
+    private var identities: [UUID: TransferIdentity] = [:]
+    private var shortBoundaries: [UUID: (offset: Int64, total: Int64)] = [:]
     private let gate: ConcurrencyGate
 
-    init(client: PikPakShareClient) {
-        self.client = client
+    convenience init(client: PikPakShareClient) {
+        self.init(
+            selectSource: { id, prefer, require in
+                try await client.downloadSelection(fileId: id, preferTranscoding: prefer, requireTranscoding: require)
+            },
+            userAgent: { await client.currentUserAgent() },
+            retryDelay: { try await Task.sleep(nanoseconds: $0) }
+        )
+    }
+
+    init(
+        selectSource: @escaping @Sendable (String, Bool, Bool) async throws -> DownloadSelection,
+        userAgent: @escaping @Sendable () async -> String,
+        retryDelay: @escaping @Sendable (UInt64) async throws -> Void
+    ) {
+        self.selectSource = selectSource
+        self.userAgent = userAgent
+        self.retryDelay = retryDelay
         self.gate = ConcurrencyGate(limit: 2)
     }
 
@@ -347,8 +449,7 @@ final class DownloadManager {
         for file in pending {
             if let current = items.first(where: { $0.fileId == file.fileId }) {
                 if current.status.canPlay {
-                    let dest = (try? Self.makeDestination(item: current, saveRoot: saveRoot))
-                    if let dest, MediaIntegrity.isPlayable(at: dest) {
+                    if let url = current.localURL, MediaIntegrity.isPlayable(at: url) {
                         continue
                     }
                     retry(current, saveRoot: saveRoot)
@@ -368,11 +469,12 @@ final class DownloadManager {
     }
 
     func retry(_ item: DownloadItem, saveRoot: URL) {
-        workerTasks[item.id]?.cancel()
+        let previous = workerTasks[item.id]
+        previous?.cancel()
         item.status = .queued
         item.errorMessage = nil
         item.bytesPerSecond = 0
-        start(item, saveRoot: saveRoot)
+        start(item, saveRoot: saveRoot, after: previous)
     }
 
     func cancel(_ item: DownloadItem) {
@@ -396,14 +498,14 @@ final class DownloadManager {
     func remove(_ ids: Set<UUID>, deleteFiles: Bool) async -> [String] {
         let selected = items.filter { ids.contains($0.id) }
         let workers = selected.map { item -> Task<Void, Never>? in
-            let worker = runningWorkers.contains(item.id) ? workerTasks[item.id] : nil
+            let worker = workerTasks[item.id]
             cancel(item)
             return worker
         }
         for worker in workers { await worker?.value }
         var errors: [String] = []
         for item in selected {
-            if deleteFiles, let url = item.destinationURL ?? item.localURL {
+            if deleteFiles, let url = item.localURL {
                 var isDirectory: ObjCBool = false
                 guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
                     items.removeAll { $0.id == item.id }
@@ -425,11 +527,12 @@ final class DownloadManager {
         return errors
     }
 
-    private func start(_ item: DownloadItem, saveRoot: URL) {
-        workerTasks[item.id]?.cancel()
+    private func start(_ item: DownloadItem, saveRoot: URL, after previous: Task<Void, Never>? = nil) {
         item.destinationURL = Self.destination(item: item, saveRoot: saveRoot)
         workerTasks[item.id] = Task { [weak self] in
+            await previous?.value
             guard let self else { return }
+            if Task.isCancelled { return }
             await self.gate.acquire()
             defer {
                 Task { await self.gate.release() }
@@ -446,96 +549,196 @@ final class DownloadManager {
 
     private func perform(_ item: DownloadItem, saveRoot: URL) async {
         item.status = .resolving
+        let useTranscoding = preferTranscoding
+        let useFallback = autoFallback
+        var temporaryAlternate: URL?
+        defer {
+            if let temporaryAlternate {
+                try? FileManager.default.removeItem(at: temporaryAlternate)
+                item.sourceKind = "original"
+                item.didAutoFallback = false
+            }
+        }
         do {
-            let ua = await client.currentUserAgent()
-            if Task.isCancelled {
-                item.status = .cancelled
-                return
-            }
+            let ua = await userAgent()
             let destination = try Self.makeDestination(item: item, saveRoot: saveRoot)
-            let existing = MediaIntegrity.fileSize(at: destination)
-            if MediaIntegrity.isComplete(at: destination, expectedSize: item.expectedSize) {
-                item.localURL = destination
-                item.receivedBytes = existing
-                item.totalBytes = max(existing, item.expectedSize)
-                item.status = .completed
-                return
+            let stage = item.localURL ?? destination.deletingLastPathComponent()
+                .appendingPathComponent(".\(item.id.uuidString).part.\(destination.pathExtension)")
+            if item.localURL == nil && FileManager.default.fileExists(atPath: destination.path) {
+                throw TransferFailure.invalidResponse("目标文件已存在，无法确认来源；已保留原文件")
             }
+            let continuing = item.localURL != nil && MediaIntegrity.fileSize(at: stage) > 0
+            let selection: DownloadSelection
+            if continuing, let url = sourceURLs[item.id] {
+                let kind: DownloadSourceType = item.sourceKind == "transcoded" ? .transcoded : (item.sourceKind == "original" ? .original : .unknown)
+                selection = DownloadSelection(url: url, sourceType: kind)
+            } else if continuing {
+                throw TransferFailure.invalidResponse("无法确认已有部分文件的来源，已保留文件")
+            } else {
+                selection = try await selectSource(item.fileId, useTranscoding, false)
+                sourceURLs[item.id] = selection.url
+            }
+            try Task.checkCancellation()
+            let source = selection.sourceType
+            if source != .unknown { item.sourceKind = source == .transcoded ? "transcoded" : "original" }
+            else { item.sourceKind = "unknown" }
+            if !continuing { item.didAutoFallback = false }
+            let expected: Int64 = source == .original ? item.expectedSize : 0
             item.status = .downloading
-            item.receivedBytes = existing
-            item.totalBytes = max(item.expectedSize, existing)
+            item.localURL = stage
+            item.receivedBytes = MediaIntegrity.fileSize(at: stage)
+            item.totalBytes = expected
 
-            var attempt = 0
-            var delayNs: UInt64 = 400_000_000
-            var lastError: Error = PikPakError.truncated(existing, item.expectedSize)
+            var activeURL = selection.url
+            var activeStage = stage
+            var activeExpected = expected
+            var lastError: Error = TransferFailure.invalidResponse("下载未完成")
+            var shortBoundary = shortBoundaries[item.id]
+            if let boundary = shortBoundary,
+               (boundary.offset != MediaIntegrity.fileSize(at: stage) || boundary.total != expected) {
+                shortBoundary = nil
+                shortBoundaries[item.id] = nil
+            }
+            var boundaryFailures = 0
+            let identity = identities[item.id] ?? TransferIdentity()
+            identities[item.id] = identity
+            var activeIdentity = identity
             var finished = false
-            var lastSize = existing
-            var stagnantRounds = 0
+            var delayNs: UInt64 = 400_000_000
+            var attempt = 0
             while attempt < 6 {
-                if Task.isCancelled { throw CancellationError() }
+                try Task.checkCancellation()
                 let startedAt = Date()
-                let startBytes = MediaIntegrity.fileSize(at: destination)
+                let startBytes = MediaIntegrity.fileSize(at: activeStage)
                 do {
-                    let remote = try await client.downloadURL(
-                        fileId: item.fileId,
-                        preferTranscoding: preferTranscoding
-                    )
-                    try Task.checkCancellation()
-                    try await FileTransfer.download(
-                        from: remote,
-                        to: destination,
-                        expectedSize: item.expectedSize,
-                        userAgent: ua
-                    ) { [weak item] written, expected in
+                    let result = try await FileTransfer.download(
+                        from: activeURL, to: activeStage, expectedSize: activeExpected,
+                        userAgent: ua, validator: activeIdentity.validator, identity: activeIdentity,
+                        boundaryProbe: useFallback && source == .original && activeStage == stage && shortBoundary?.offset == startBytes
+                    ) { [weak item] written, total in
                         Task { @MainActor in
-                            guard let item else { return }
+                            guard let item, item.status == .downloading else { return }
                             item.receivedBytes = written
-                            if expected > 0 {
-                                item.totalBytes = max(expected, item.expectedSize)
-                            }
+                            item.totalBytes = total
                             let elapsed = Date().timeIntervalSince(startedAt)
                             if elapsed > 0.25 {
                                 item.bytesPerSecond = Double(max(0, written - startBytes)) / elapsed
                             }
                         }
                     }
+                    item.totalBytes = result.total
                     finished = true
                     break
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
+                    try Task.checkCancellation()
                     lastError = error
                     attempt += 1
-                    let now = MediaIntegrity.fileSize(at: destination)
-                    if now > lastSize + 64 * 1024 {
-                        lastSize = now
-                        stagnantRounds = 0
+                    if case TransferFailure.shortRange(let offset, let total) = error,
+                       activeExpected > 0, total == activeExpected, offset < total {
+                        shortBoundary = (offset, total)
+                        shortBoundaries[item.id] = shortBoundary
+                        boundaryFailures = 0
+                        NSLog("下载诊断：完整接收短范围 %lld/%lld，等待边界确认", offset, total)
+                    } else if case TransferFailure.shortDeclared(let offset, let total) = error,
+                              activeExpected > 0, total == activeExpected, offset < total {
+                        shortBoundary = (offset, total)
+                        shortBoundaries[item.id] = shortBoundary
+                        boundaryFailures = 0
+                        NSLog("下载诊断：来源声明较小的总长 %lld/%lld，等待边界确认", offset, total)
+                    } else if case TransferFailure.unsatisfiedRange(let total) = error,
+                              useFallback, source == .original, activeStage == stage,
+                              let boundary = shortBoundary, startBytes == boundary.offset,
+                              (total == nil || total == boundary.offset || total == boundary.total) {
+                        boundaryFailures += 1
+                        NSLog("下载诊断：边界续传返回 416，确认 %d/2", boundaryFailures)
+                    } else if case TransferFailure.boundaryAvailable = error {
+                        shortBoundary = nil
+                        shortBoundaries[item.id] = nil
+                        boundaryFailures = 0
+                        NSLog("下载诊断：边界可访问，不切换转码来源")
                     } else {
-                        stagnantRounds += 1
+                        boundaryFailures = 0
+                        if case TransferFailure.invalidResponse = error {
+                            shortBoundary = nil
+                            shortBoundaries[item.id] = nil
+                        }
+                        NSLog("下载诊断：未满足换源确认条件，继续原源重试")
                     }
-                    if stagnantRounds >= 2, MediaIntegrity.isPlayable(at: destination) {
-                        break
+                    if useFallback, source == .original, activeStage == stage, boundaryFailures >= 2 {
+                        do {
+                            let alternate = try await selectSource(item.fileId, true, true)
+                            try Task.checkCancellation()
+                            guard alternate.url != selection.url else {
+                                throw TransferFailure.invalidResponse("转码地址与原始地址相同")
+                            }
+                            NSLog("下载诊断：边界多次不可获取，切换转码来源")
+                            shortBoundaries[item.id] = nil
+                            activeURL = alternate.url
+                            activeStage = destination.deletingLastPathComponent()
+                                .appendingPathComponent(".\(item.id.uuidString).transcoded.part.\(destination.pathExtension)")
+                            temporaryAlternate = activeStage
+                            activeExpected = 0
+                            activeIdentity = TransferIdentity()
+                            item.sourceKind = "transcoded"
+                            item.didAutoFallback = true
+                            item.receivedBytes = 0
+                            item.totalBytes = 0
+                            attempt = 0
+                            continue
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            lastError = TransferFailure.invalidResponse("当前原始来源疑似不完整，无法取得可用的转码来源")
+                            break
+                        }
                     }
                     if attempt >= 6 { break }
-                    try await Task.sleep(nanoseconds: delayNs)
+                    try await retryDelay(delayNs)
                     delayNs = min(delayNs * 2, 8_000_000_000)
                 }
             }
-
-            let finalSize = MediaIntegrity.fileSize(at: destination)
-            item.receivedBytes = finalSize
+            try Task.checkCancellation()
             item.bytesPerSecond = 0
-            item.localURL = destination
-            if finished, MediaIntegrity.isComplete(at: destination, expectedSize: item.expectedSize) {
+            if finished {
+                guard !FileManager.default.fileExists(atPath: destination.path) else {
+                    if activeStage != stage { temporaryAlternate = nil }
+                    throw TransferFailure.invalidResponse("目标文件已存在，下载文件已保留在 \(activeStage.path)")
+                }
+                do {
+                    try FileManager.default.moveItem(at: activeStage, to: destination)
+                } catch {
+                    if activeStage != stage { temporaryAlternate = nil }
+                    throw TransferFailure.invalidResponse("无法保存目标文件，下载文件已保留在 \(activeStage.path)：\(error.localizedDescription)")
+                }
+                if activeStage != stage {
+                    temporaryAlternate = nil
+                    try? FileManager.default.removeItem(at: stage)
+                }
+                item.localURL = destination
+                item.receivedBytes = MediaIntegrity.fileSize(at: destination)
+                item.totalBytes = item.receivedBytes
                 item.status = .completed
-                item.totalBytes = max(finalSize, item.expectedSize)
                 item.errorMessage = nil
-            } else if MediaIntegrity.isPlayable(at: destination) {
-                item.status = .partial
-                item.totalBytes = max(finalSize, item.expectedSize)
-                item.errorMessage = "源站下不完，已保留 \(PathUtil.formatBytes(finalSize)) / \(PathUtil.formatBytes(max(item.expectedSize, finalSize)))，可先播放"
             } else {
-                throw lastError
+                if activeStage != stage {
+                    try? FileManager.default.removeItem(at: activeStage)
+                    item.sourceKind = "original"
+                    item.didAutoFallback = false
+                }
+                item.localURL = stage
+                item.receivedBytes = MediaIntegrity.fileSize(at: stage)
+                item.totalBytes = max(item.receivedBytes, expected)
+                if MediaIntegrity.isPlayable(at: stage) {
+                    item.status = .partial
+                    item.errorMessage = "下载未完成，已保留 \(PathUtil.formatBytes(item.receivedBytes)) / \(PathUtil.formatBytes(item.totalBytes))，播放状态未知。\(lastError.localizedDescription)"
+                    if useFallback, source == .original, shortBoundary != nil {
+                        item.errorMessage? += "；自动换源未触发：边界确认不足"
+                    }
+                } else {
+                    throw lastError
+                }
             }
         } catch is CancellationError {
             item.status = .cancelled
@@ -544,7 +747,6 @@ final class DownloadManager {
             item.errorMessage = error.localizedDescription
             item.retryCount += 1
         }
-        workerTasks[item.id] = nil
     }
 
     static func destination(item: DownloadItem, saveRoot: URL) -> URL {

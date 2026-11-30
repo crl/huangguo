@@ -144,6 +144,17 @@ struct CaptchaInitResponse: Decodable {
     }
 }
 
+enum DownloadSourceType {
+    case original
+    case transcoded
+    case unknown
+}
+
+struct DownloadSelection {
+    let url: URL
+    let sourceType: DownloadSourceType
+}
+
 actor PikPakShareClient {
     private let session: URLSession
     private var profile: PikPakClientProfile
@@ -263,26 +274,48 @@ actor PikPakShareClient {
     }
 
     func downloadURL(fileId: String, preferTranscoding: Bool) async throws -> URL {
+        try await downloadSelection(fileId: fileId, preferTranscoding: preferTranscoding).url
+    }
+
+    func downloadSelection(
+        fileId: String,
+        preferTranscoding: Bool,
+        requireTranscoding: Bool = false
+    ) async throws -> DownloadSelection {
         let response = try await getFileInfo(fileId: fileId)
-        let info = response.fileInfo
-        let direct = info?.webContentLink ?? ""
+        return try Self.selectDownload(info: response.fileInfo, preferTranscoding: preferTranscoding, requireTranscoding: requireTranscoding)
+    }
+
+    static func selectDownload(
+        info: ShareFileDTO?,
+        preferTranscoding: Bool,
+        requireTranscoding: Bool = false
+    ) throws -> DownloadSelection {
+        func selection(_ value: String?, source: DownloadSourceType) -> DownloadSelection? {
+            guard let value, !value.isEmpty,
+                  let url = URL(string: value),
+                  let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+                  let host = url.host, !host.isEmpty else { return nil }
+            return DownloadSelection(url: url, sourceType: source)
+        }
+
         let medias = info?.medias ?? []
-
-        var candidate = ""
-        if preferTranscoding, medias.count > 1, let url = medias[1].link?.url, !url.isEmpty {
-            candidate = url
-        } else if !direct.isEmpty {
-            candidate = direct
-        } else if let origin = medias.first(where: { $0.isOrigin == true })?.link?.url, !origin.isEmpty {
-            candidate = origin
-        } else if let url = medias.first?.link?.url, !url.isEmpty {
-            candidate = url
+        func firstMedia(_ origin: Bool?, source: DownloadSourceType) -> DownloadSelection? {
+            for media in medias where media.isOrigin == origin {
+                if let result = selection(media.link?.url, source: source) { return result }
+            }
+            return nil
         }
 
-        guard let url = URL(string: candidate), !candidate.isEmpty else {
-            throw PikPakError.noDownloadURL
+        if preferTranscoding || requireTranscoding {
+            if let result = firstMedia(false, source: .transcoded) { return result }
+            if requireTranscoding { throw PikPakError.noDownloadURL }
         }
-        return url
+        if let result = selection(info?.webContentLink, source: .original) { return result }
+        if let result = firstMedia(true, source: .original) { return result }
+        if let result = firstMedia(nil, source: .unknown) { return result }
+        if let result = firstMedia(false, source: .transcoded) { return result }
+        throw PikPakError.noDownloadURL
     }
 
     func currentUserAgent() -> String { userAgent }

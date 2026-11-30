@@ -96,6 +96,18 @@ struct TopBarView: View {
                     store.downloads.preferTranscoding = value
                 }
 
+                Toggle(isOn: $store.autoFallback) {
+                    Text("失败自动换源重试")
+                        .font(.caption)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(Theme.rose)
+                .help("仅当原始来源疑似不完整时尝试转码，清晰度可能更低")
+                .onChange(of: store.autoFallback) { _, _ in
+                    store.persistSettings()
+                }
+
                 Spacer()
             }
         }

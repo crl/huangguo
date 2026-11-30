@@ -154,10 +154,19 @@ struct DownloadRowView: View {
                     .lineLimit(1)
                     .padding(.leading, 34)
             }
+            HStack(spacing: 8) {
+                Text(item.sourceKind == "transcoded" ? "转码源" : (item.sourceKind == "original" ? "原始源" : "来源未知"))
+                if item.didAutoFallback {
+                    Text("已自动切换")
+                }
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .padding(.leading, 34)
             if item.status == .downloading || item.status == .resolving {
                 BlossomProgress(value: item.progress)
                 HStack {
-                    Text("\(PathUtil.formatBytes(item.receivedBytes)) / \(PathUtil.formatBytes(max(item.totalBytes, item.expectedSize)))")
+                    Text("\(PathUtil.formatBytes(item.receivedBytes)) / \(item.totalBytes > 0 ? PathUtil.formatBytes(item.totalBytes) : "未知")")
                     Spacer()
                     if item.bytesPerSecond > 0 {
                         Text("\(PathUtil.formatBytes(Int64(item.bytesPerSecond)))/s")
@@ -181,8 +190,8 @@ struct DownloadRowView: View {
             }
 
             HStack {
-                if item.status == .failed || item.status == .cancelled || item.status.canPlay {
-                    Button(item.status == .partial ? "继续下载" : (item.status.canPlay ? "重新下载" : "重试"), action: onRetry)
+                if item.status == .failed || item.status == .cancelled || item.status == .partial {
+                    Button(item.status == .partial ? "继续下载" : "重试", action: onRetry)
                 }
                 if item.status == .downloading || item.status == .queued || item.status == .resolving {
                     Button("取消", role: .destructive, action: onCancel)
